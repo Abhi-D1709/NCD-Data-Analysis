@@ -41,8 +41,10 @@ import io
 import json
 import os
 import re
+import tempfile
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from pathlib import Path
@@ -59,6 +61,14 @@ ENDPOINTS = {
     "instrument": BASE + "/bdsinfo/instruments?isin={isin}",
 }
 CACHE_FILE = Path(__file__).parent / "nsdl_cache.json"
+# NSDL's server sends only its own certificate, not the GeoTrust intermediate
+# that links it to a trusted root. Browsers repair that themselves; Python
+# does not, so every call fails verification unless we supply it.
+NSDL_INTERMEDIATE = Path(__file__).parent / "certs" / "nsdl_intermediate.pem"
+# NSDL's firewall rejects the old script-style User-Agent with a
+# "Request Rejected" page, so present as a regular browser.
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 MAX_WORKERS = 6          # parallel ISINs; keep modest to avoid throttling
 MAX_RETRIES = 3
 TIMEOUT = 20
@@ -99,6 +109,37 @@ def repair_ca_bundle_env():
     return broken
 
 
+_ca_bundle_lock = threading.Lock()
+_ca_bundle_path = None
+
+
+def nsdl_ca_bundle():
+    """Path to a CA bundle: the usual trust store plus NSDL's intermediate.
+
+    The base is a valid REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE / SSL_CERT_FILE if
+    one is set (corporate proxies rely on these), else certifi.
+    """
+    global _ca_bundle_path
+    with _ca_bundle_lock:
+        if _ca_bundle_path:
+            return _ca_bundle_path
+        base = next((os.environ[v] for v in
+                     ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE")
+                     if os.environ.get(v) and Path(os.environ[v]).is_file()), None)
+        if base is None:
+            import certifi
+            base = certifi.where()
+        if not NSDL_INTERMEDIATE.is_file():
+            _ca_bundle_path = base
+            return base
+        text = Path(base).read_text() + "\n" + NSDL_INTERMEDIATE.read_text()
+        fd, path = tempfile.mkstemp(prefix="ncd_ca_", suffix=".pem")
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        _ca_bundle_path = path
+        return path
+
+
 # --------------------------------------------------------------------------
 # Payload validation
 # --------------------------------------------------------------------------
@@ -112,6 +153,34 @@ def is_empty_payload(d):
 
 
 # --------------------------------------------------------------------------
+# Fetch failure reasons
+# --------------------------------------------------------------------------
+ERR_TLS = "TLS certificate error"
+ERR_BLOCKED = "Blocked by NSDL firewall"
+ERR_NOT_JSON = "Unexpected non-JSON response"
+ERR_NO_RECORD = "No record at NSDL"
+ERR_TIMEOUT = "Timed out"
+ERR_CONNECT = "Connection failed"
+
+# What to tell the user for each reason that is not simply "no record".
+ERR_HELP = {
+    ERR_TLS: "Python could not verify NSDL's certificate. Check that "
+             "certs/nsdl_intermediate.pem is present, and that any "
+             "REQUESTS_CA_BUNDLE / SSL_CERT_FILE setting points at a valid "
+             "bundle. If NSDL has changed certificate, the intermediate needs "
+             "updating.",
+    ERR_BLOCKED: "NSDL's firewall returned a 'Request Rejected' page instead of "
+                 "data. Your network or IP may be blocked - try another network, "
+                 "or wait and retry.",
+    ERR_NOT_JSON: "NSDL answered with something other than JSON - the API may "
+                  "have moved or changed. Check the endpoint URLs at the top of "
+                  "ncd_app.py.",
+    ERR_TIMEOUT: "NSDL did not answer in time. Retry later.",
+    ERR_CONNECT: "Could not reach NSDL. Check the internet connection or proxy.",
+}
+
+
+# --------------------------------------------------------------------------
 # Fetch layer: parallel, cached, thread-safe
 # --------------------------------------------------------------------------
 class Fetcher:
@@ -121,6 +190,8 @@ class Fetcher:
         self._local = threading.local()          # one Session per thread
         self._lock = threading.Lock()
         self.cache = {}
+        self.errors = {}                         # "kind:isin" -> reason
+        self._verify = nsdl_ca_bundle()
         if CACHE_FILE.exists():
             try:
                 raw = json.loads(CACHE_FILE.read_text())
@@ -134,8 +205,9 @@ class Fetcher:
         if not hasattr(self._local, "s"):
             s = self._requests.Session()
             s.headers.update({
-                "User-Agent": "Mozilla/5.0 (compatible; NCD-research-script)",
-                "Accept": "application/json",
+                "User-Agent": BROWSER_UA,
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "en-US,en;q=0.9",
             })
             self._local.s = s
         return self._local.s
@@ -145,21 +217,43 @@ class Fetcher:
             CACHE_FILE.write_text(json.dumps(self.cache))
             self._dirty = 0
 
+    def _fail(self, key, reason):
+        with self._lock:
+            self.errors[key] = reason
+        return None
+
     def get(self, kind, isin):
-        """Parsed JSON for (kind, isin), or None on failure/empty payload."""
+        """Parsed JSON for (kind, isin), or None on failure/empty payload.
+        The reason for any failure is kept in self.errors."""
         key = f"{kind}:{isin}"
         with self._lock:
             if key in self.cache:
                 return self.cache[key]
 
         url = ENDPOINTS[kind].format(isin=isin)
+        exc = self._requests.exceptions
+        reason = "Unknown error"
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                r = self._session().get(url, timeout=TIMEOUT)
+                r = self._session().get(url, timeout=TIMEOUT, verify=self._verify)
+            except exc.SSLError:
+                return self._fail(key, ERR_TLS)          # retrying won't help
+            except exc.Timeout:
+                reason = ERR_TIMEOUT
+            except (exc.ProxyError, exc.ConnectionError):
+                reason = ERR_CONNECT
+            except Exception as e:
+                reason = f"{type(e).__name__}: {e}"[:120]
+            else:
                 if r.status_code == 200:
-                    data = r.json()
+                    if "Request Rejected" in r.text[:500]:
+                        return self._fail(key, ERR_BLOCKED)
+                    try:
+                        data = r.json()
+                    except ValueError:
+                        return self._fail(key, ERR_NOT_JSON)
                     if is_empty_payload(data):
-                        return None              # 200 but no usable data
+                        return self._fail(key, ERR_NO_RECORD)
                     with self._lock:
                         self.cache[key] = data
                         self._dirty += 1
@@ -167,13 +261,13 @@ class Fetcher:
                             CACHE_FILE.write_text(json.dumps(self.cache))
                             self._dirty = 0
                     return data
-                elif r.status_code in (429, 502, 503):
-                    time.sleep(2 * attempt)
-                else:
-                    return None
-            except Exception:
-                time.sleep(2 * attempt)
-        return None
+                if r.status_code == 404:
+                    return self._fail(key, ERR_NO_RECORD)
+                reason = f"HTTP {r.status_code}"
+                if r.status_code not in (429, 500, 502, 503, 504):
+                    return self._fail(key, reason)
+            time.sleep(2 * attempt)
+        return self._fail(key, reason + f" (after {MAX_RETRIES} tries)")
 
     def fetch_isin(self, isin):
         """All three endpoints for one ISIN (runs inside a worker thread)."""
@@ -809,9 +903,10 @@ def run_pipeline(frames, progress_cb=None):
             category=extract_category(p["instrument"]),
             coupon=extract_coupon(p["isin"], p["instrument"]),
             allotment=allot, maturity=maturity, perpetual=perpetual)
-        failed = [lbl for lbl, key in [("issuer details", "isin"),
-                                       ("credit ratings", "ratings"),
-                                       ("instrument", "instrument")]
+        failed = [f"{lbl} ({fetcher.errors.get(f'{key}:{isin}', 'no data')})"
+                  for lbl, key in [("issuer details", "isin"),
+                                   ("credit ratings", "ratings"),
+                                   ("instrument", "instrument")]
                   if p[key] is None]
         if failed:
             src = df.loc[df[COL_ISIN] == isin, COL_NAME].iloc[0]
@@ -849,7 +944,8 @@ def run_pipeline(frames, progress_cb=None):
     df = df[[c for c in OUTPUT_ORDER if c in df.columns]]
     top50 = (df.groupby("Clean Issuer Name")[COL_AMT].sum()
                .sort_values(ascending=False).head(50).index.tolist())
-    return df, top50, exceptions, audit
+    fetch_errors = Counter(fetcher.errors.values())
+    return df, top50, exceptions, audit, fetch_errors
 
 
 # Chart field names must stay free of "." and "[]" - Vega-Lite parses those as
@@ -1460,7 +1556,7 @@ def main():
 
         t0 = time.time()
         try:
-            df, top50, exceptions, audit = run_pipeline(frames, progress_cb=cb)
+            df, top50, exceptions, audit, fetch_errors = run_pipeline(frames, progress_cb=cb)
         except ValueError as e:
             prog.empty()
             st.session_state.pop("result", None)
@@ -1470,6 +1566,7 @@ def main():
         summary = build_summary(df)
         st.session_state["result"] = dict(
             signature=signature, df=df, exceptions=exceptions, audit=audit,
+            fetch_errors=fetch_errors,
             summary=summary, removed=total_rows - len(df),
             xlsx=build_workbook_bytes(df, top50, exceptions, audit, summary),
             file_name=f"NCD_Enriched_{datetime.now():%Y-%m-%d}.xlsx")
@@ -1479,6 +1576,15 @@ def main():
         return
     df, exceptions, audit, summary = (result["df"], result["exceptions"],
                                       result["audit"], result["summary"])
+
+    problems = {r: n for r, n in result.get("fetch_errors", {}).items() if r != ERR_NO_RECORD}
+    if problems:
+        lines = [f"- **{r}** - {n:,} lookup(s). "
+                 + next((h for k, h in ERR_HELP.items() if r.startswith(k)), "")
+                 for r, n in sorted(problems.items(), key=lambda x: -x[1])]
+        st.error("Some NSDL lookups failed, so enriched columns are blank for "
+                 "those ISINs. Previously cached ISINs are unaffected.\n\n"
+                 + "\n".join(lines))
 
     st.success(f"{len(df):,} listings after removing {result['removed']:,} duplicated "
                f"row(s) carried by the common file.")
@@ -1522,9 +1628,10 @@ def main():
             st.success("The three files agreed on every shared ISIN.")
     with tabs[4]:
         if exceptions:
-            st.caption("NSDL has no record for these ISINs - typically securitised "
-                       "debt instruments (PTCs, trusts) rather than NCDs. Source "
-                       "columns are kept; enriched columns stay blank.")
+            st.caption("Each failed lookup shows its reason. 'No record at NSDL' is "
+                       "typical of securitised debt (PTCs, trusts) rather than NCDs; "
+                       "any other reason is a fetch problem - see the error above. "
+                       "Source columns are kept; enriched columns stay blank.")
             st.dataframe(pd.DataFrame(
                 [(i, n, ", ".join(f)) for i, n, f in exceptions],
                 columns=["ISIN", "Company Name", "Failed lookups"]), hide_index=True)

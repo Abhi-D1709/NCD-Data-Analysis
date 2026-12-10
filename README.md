@@ -74,10 +74,20 @@ logged on the `Reconciliation` sheet.
    the Summary figures
 4. `Top_50_Issuers` - live COUNTIFS/SUMIFS formulas against sheet 1
 5. `Reconciliation` - cross-file disagreements and any excluded public issues
-6. `Exceptions` - ISINs NSDL has no record of (typically securitised debt
-   instruments - PTCs and trusts - rather than NCDs)
+6. `Exceptions` - ISINs whose lookups failed, with the reason for each
+   ("No record at NSDL" is typical of PTCs and trusts; anything else - TLS
+   error, firewall block, timeout - is a fetch problem, also flagged in red in
+   the app)
 
 ## Cache
 
 `nsdl_cache.json` (next to the app) stores every successful API response;
 already-seen ISINs resolve instantly. Public data, no secrets.
+
+## NSDL certificate
+
+NSDL's server omits its intermediate certificate, which Python cannot verify
+without. `certs/nsdl_intermediate.pem` (GeoTrust G5 TLS RSA4096 SHA384 2022
+CA1, valid to 2032) is added to the trust store at runtime. If NSDL changes
+certificate and the app reports "TLS certificate error", replace that file
+with the new intermediate from the certificate's "CA Issuers" URL.
