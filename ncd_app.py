@@ -34,7 +34,9 @@ Run:
 Notes:
   * A JSON cache (nsdl_cache.json, saved next to this file) stores every
     successful API response - re-processing the same ISINs is instant.
-  * Fetching runs 6 ISINs in parallel (~40-60s for 200 fresh ISINs).
+  * Fetching is rate-limited (2 ISINs at a time, one request per 0.4s) to
+    stay under NSDL's bot protection: ~4 min for 200 fresh ISINs. If NSDL
+    starts blocking, the run stops requesting and says so.
 """
 
 import io
@@ -69,7 +71,10 @@ NSDL_INTERMEDIATE = Path(__file__).parent / "certs" / "nsdl_intermediate.pem"
 # "Request Rejected" page, so present as a regular browser.
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-MAX_WORKERS = 6          # parallel ISINs; keep modest to avoid throttling
+# Keep the request rate low: a burst of lookups trips NSDL's bot protection,
+# which then serves a JavaScript challenge page instead of data.
+MAX_WORKERS = 2          # parallel ISINs
+MIN_INTERVAL = 0.4       # seconds between any two requests, across all threads
 MAX_RETRIES = 3
 TIMEOUT = 20
 
@@ -157,6 +162,8 @@ def is_empty_payload(d):
 # --------------------------------------------------------------------------
 ERR_TLS = "TLS certificate error"
 ERR_BLOCKED = "Blocked by NSDL firewall"
+ERR_CHALLENGE = "NSDL bot-protection challenge"
+ERR_SKIPPED = "Skipped - NSDL was blocking requests"
 ERR_NOT_JSON = "Unexpected non-JSON response"
 ERR_NO_RECORD = "No record at NSDL"
 ERR_TIMEOUT = "Timed out"
@@ -172,6 +179,12 @@ ERR_HELP = {
     ERR_BLOCKED: "NSDL's firewall returned a 'Request Rejected' page instead of "
                  "data. Your network or IP may be blocked - try another network, "
                  "or wait and retry.",
+    ERR_CHALLENGE: "NSDL's firewall served a JavaScript bot-protection challenge "
+                   "instead of data - usually after too many requests in a short "
+                   "time. The run stopped requesting at that point. Wait a while "
+                   "(an hour or more) and build again; ISINs already fetched are "
+                   "cached and won't be requested again.",
+    ERR_SKIPPED: "Not requested because NSDL had started blocking - see above.",
     ERR_NOT_JSON: "NSDL answered with something other than JSON - the API may "
                   "have moved or changed. Check the endpoint URLs at the top of "
                   "ncd_app.py.",
@@ -200,6 +213,18 @@ class Fetcher:
             except Exception:
                 self.cache = {}
         self._dirty = 0
+        self._halted = None                      # reason, once NSDL blocks us
+        self._rate_lock = threading.Lock()
+        self._next_slot = 0.0
+
+    def _wait_turn(self):
+        """Space requests MIN_INTERVAL apart across all worker threads."""
+        with self._rate_lock:
+            now = time.monotonic()
+            slot = max(now, self._next_slot)
+            self._next_slot = slot + MIN_INTERVAL
+        if slot > now:
+            time.sleep(slot - now)
 
     def _session(self):
         if not hasattr(self._local, "s"):
@@ -230,11 +255,15 @@ class Fetcher:
             if key in self.cache:
                 return self.cache[key]
 
+        if self._halted:
+            return self._fail(key, ERR_SKIPPED)
+
         url = ENDPOINTS[kind].format(isin=isin)
         exc = self._requests.exceptions
         reason = "Unknown error"
         for attempt in range(1, MAX_RETRIES + 1):
             try:
+                self._wait_turn()
                 r = self._session().get(url, timeout=TIMEOUT, verify=self._verify)
             except exc.SSLError:
                 return self._fail(key, ERR_TLS)          # retrying won't help
@@ -246,8 +275,14 @@ class Fetcher:
                 reason = f"{type(e).__name__}: {e}"[:120]
             else:
                 if r.status_code == 200:
-                    if "Request Rejected" in r.text[:500]:
-                        return self._fail(key, ERR_BLOCKED)
+                    head = r.text[:2000]
+                    blocked = (ERR_BLOCKED if "Request Rejected" in head else
+                               ERR_CHALLENGE if ("TSPD" in head or "bobcmn" in head)
+                               else None)
+                    if blocked:
+                        # Stop requesting: more calls only prolong the block.
+                        self._halted = blocked
+                        return self._fail(key, blocked)
                     try:
                         data = r.json()
                     except ValueError:
