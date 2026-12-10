@@ -91,9 +91,9 @@ active securities (`bdsinfo/listofsecurities?type=Active`): issuer type,
 industry, issuer name, ratings, coupon, allotment and maturity dates.
 Category of Instrument isn't in the list. Filled rows say so in Data Notes.
 
-The list is downloaded at most once a day when a build runs. NSDL's download
-is unreliable (it fails in a browser too), so the last good copy is kept in
-`securities_list.csv.gz` (committed) and used when a download fails.
+The list is downloaded afresh on every build. If NSDL's download fails (it
+is unreliable, even in a browser), the app falls back to its last successful
+download on that machine, if any. Nothing is committed to the repo.
 
 ## NSDL certificate
 

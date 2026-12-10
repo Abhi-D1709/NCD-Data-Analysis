@@ -72,12 +72,12 @@ NSDL_INTERMEDIATE = Path(__file__).parent / "certs" / "nsdl_intermediate.pem"
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 # NSDL's downloadable list of all active securities. Used to fill whatever the
-# per-ISIN API lookups fail to return. Refreshed at most once a day; the last
-# good copy is kept next to the app (and committed, so a fresh deploy has one).
+# per-ISIN API lookups fail to return. Downloaded afresh on every build; the
+# last successful download is kept on disk (never committed) only as a
+# fallback for when NSDL's download fails.
 SECLIST_URL = BASE + "/bdsinfo/listofsecurities?type=Active"
 SECLIST_FILE = Path(__file__).parent / "securities_list.csv.gz"
 SECLIST_META = Path(__file__).parent / "securities_list.meta.json"
-SECLIST_MAX_AGE_H = 24
 SECLIST_TIMEOUT = 180
 
 # Keep the request rate low: a burst of lookups trips NSDL's bot protection,
@@ -400,22 +400,14 @@ def load_securities_list(fetcher):
         except Exception:
             meta = {}
     saved_at = meta.get("downloaded")
-    age_h = None
-    if saved_at:
-        try:
-            age_h = (datetime.now() - datetime.fromisoformat(saved_at)).total_seconds() / 3600
-        except ValueError:
-            age_h = None
 
     def saved(note):
         if not SECLIST_FILE.exists():
-            return None, note + " No saved copy to fall back on."
+            return None, note + " No earlier download to fall back on."
         df = pd.read_csv(SECLIST_FILE, dtype=str).set_index("isin")
         when = saved_at[:10] if saved_at else "unknown date"
-        return df, f"{note} Using the saved copy from {when} ({len(df):,} securities)."
-
-    if age_h is not None and age_h < SECLIST_MAX_AGE_H and SECLIST_FILE.exists():
-        return saved("Securities list is less than a day old.")
+        return df, (f"{note} Using the last successful download, from {when} "
+                    f"({len(df):,} securities).")
     if fetcher._halted:
         return saved("Skipped downloading the securities list (NSDL is blocking).")
 
