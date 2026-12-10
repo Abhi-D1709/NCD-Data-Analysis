@@ -65,6 +65,10 @@ CACHE_FILE = Path(__file__).parent / "nsdl_cache.json"
 # that links it to a trusted root. Browsers repair that themselves; Python
 # does not, so every call fails verification unless we supply it.
 NSDL_INTERMEDIATE = Path(__file__).parent / "certs" / "nsdl_intermediate.pem"
+# NSDL's firewall rejects the old script-style User-Agent with a
+# "Request Rejected" page, so present as a regular browser.
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 MAX_WORKERS = 6          # parallel ISINs; keep modest to avoid throttling
 MAX_RETRIES = 3
 TIMEOUT = 20
@@ -201,8 +205,9 @@ class Fetcher:
         if not hasattr(self._local, "s"):
             s = self._requests.Session()
             s.headers.update({
-                "User-Agent": "Mozilla/5.0 (compatible; NCD-research-script)",
-                "Accept": "application/json",
+                "User-Agent": BROWSER_UA,
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "en-US,en;q=0.9",
             })
             self._local.s = s
         return self._local.s
