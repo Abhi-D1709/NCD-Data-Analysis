@@ -28,3 +28,7 @@ desktop.ini
 # NOTE: nsdl_cache.json is deliberately NOT ignored - committing it seeds
 # the deployed app with already-fetched NSDL responses (public data, no secrets).
 # If you'd rather keep the repo lean, add the line:  nsdl_cache.json
+
+# Securities list: downloaded fresh on every build, never committed.
+securities_list.csv.gz
+securities_list.meta.json

@@ -71,6 +71,15 @@ NSDL_INTERMEDIATE = Path(__file__).parent / "certs" / "nsdl_intermediate.pem"
 # "Request Rejected" page, so present as a regular browser.
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# NSDL's downloadable list of all active securities. Used to fill whatever the
+# per-ISIN API lookups fail to return. Downloaded afresh on every build; the
+# last successful download is kept on disk (never committed) only as a
+# fallback for when NSDL's download fails.
+SECLIST_URL = BASE + "/bdsinfo/listofsecurities?type=Active"
+SECLIST_FILE = Path(__file__).parent / "securities_list.csv.gz"
+SECLIST_META = Path(__file__).parent / "securities_list.meta.json"
+SECLIST_TIMEOUT = 180
+
 # Keep the request rate low: a burst of lookups trips NSDL's bot protection,
 # which then serves a JavaScript challenge page instead of data.
 MAX_WORKERS = 2          # parallel ISINs
@@ -165,7 +174,7 @@ ERR_BLOCKED = "Blocked by NSDL firewall"
 ERR_CHALLENGE = "NSDL bot-protection challenge"
 ERR_SKIPPED = "Skipped - NSDL was blocking requests"
 ERR_NOT_JSON = "Unexpected non-JSON response"
-ERR_NO_RECORD = "No record at NSDL"
+ERR_NO_RECORD = "Not at NSDL (likely SDI/PTC)"
 ERR_TIMEOUT = "Timed out"
 ERR_CONNECT = "Connection failed"
 
@@ -296,7 +305,9 @@ class Fetcher:
                             CACHE_FILE.write_text(json.dumps(self.cache))
                             self._dirty = 0
                     return data
-                if r.status_code == 404:
+                # NSDL answers 400 for ISINs it doesn't hold (securitised
+                # debt - PTCs, SDIs - in practice), 404 for unknown paths.
+                if r.status_code in (400, 404):
                     return self._fail(key, ERR_NO_RECORD)
                 reason = f"HTTP {r.status_code}"
                 if r.status_code not in (429, 500, 502, 503, 504):
@@ -314,6 +325,167 @@ class Fetcher:
 
 
 # --------------------------------------------------------------------------
+# NSDL securities list (fallback source)
+# --------------------------------------------------------------------------
+# Our key -> header candidates, compared lower-case with non-letters removed.
+# Spreadsheet headers first, then likely JSON field names.
+SECLIST_FIELDS = {
+    "isin":   ["isin"],
+    "issuer": ["nameofissuer", "issuername"],
+    "desc":   ["securitydescription", "instrumentdesc", "securitydesc"],
+    "mode":   ["modeofissue"],
+    "allot":  ["dateofallotment", "allotmentdate"],
+    "redeem": ["dateofredemptionconversion", "dateofredemption", "redemptiondate"],
+    "coupon": ["couponrate", "couponrateinpercent", "couponratepercent"],
+    "rating": ["creditrating", "creditratings"],
+    "sector": ["businesssector", "basicindustry", "basicindusrty"],
+    "owner":  ["typeofissuerownership", "issuertypeowner"],
+}
+
+
+def _hdr(h):
+    return re.sub(r"[^a-z]", "", str(h).lower())
+
+
+def _seclist_frame(content):
+    """Parse the downloaded list (xlsx, xls, JSON or CSV) into our columns.
+    Raises ValueError with a reason when the payload isn't the list."""
+    head = content[:3000]
+    if head.lstrip().startswith(b"<"):
+        text = head.decode("utf-8", "ignore")
+        if "Request Rejected" in text:
+            raise ValueError(ERR_BLOCKED)
+        if "TSPD" in text or "bobcmn" in text:
+            raise ValueError(ERR_CHALLENGE)
+        raise ValueError("NSDL sent a web page instead of the file")
+    if head.startswith(b"PK") or head.startswith(b"\xd0\xcf\x11\xe0"):
+        raw = pd.read_excel(io.BytesIO(content), header=None, dtype=str)
+        # The header row isn't necessarily the first one.
+        hdr_row = next((i for i in range(min(15, len(raw)))
+                        if "isin" in {_hdr(v) for v in raw.iloc[i]}), None)
+        if hdr_row is None:
+            raise ValueError("no ISIN column in the downloaded file")
+        df = raw.iloc[hdr_row + 1:].copy()
+        df.columns = [str(v) for v in raw.iloc[hdr_row]]
+    elif head.lstrip()[:1] in (b"[", b"{"):
+        data = json.loads(content)
+        if isinstance(data, dict):
+            data = next((v for v in data.values() if isinstance(v, list)), [])
+        df = pd.DataFrame(data).astype(str)
+    else:
+        df = pd.read_csv(io.BytesIO(content), dtype=str)
+
+    cols = {}
+    norm = {_hdr(c): c for c in df.columns}
+    for key, cands in SECLIST_FIELDS.items():
+        src = next((norm[c] for c in cands if c in norm), None)
+        if src is not None:
+            cols[key] = src
+    if "isin" not in cols:
+        raise ValueError("no ISIN column in the downloaded file")
+    out = df[list(cols.values())].rename(columns={v: k for k, v in cols.items()})
+    out["isin"] = out["isin"].astype(str).str.strip().str.upper()
+    out = out[out["isin"].str.match(ISIN_RE)].drop_duplicates("isin")
+    if len(out) < 1000:
+        raise ValueError(f"downloaded list has only {len(out)} securities")
+    return out.replace({"nan": None, "None": None, "": None})
+
+
+def load_securities_list(fetcher):
+    """(DataFrame indexed by ISIN or None, one-line status for the UI)."""
+    meta = {}
+    if SECLIST_META.exists():
+        try:
+            meta = json.loads(SECLIST_META.read_text())
+        except Exception:
+            meta = {}
+    saved_at = meta.get("downloaded")
+
+    def saved(note):
+        if not SECLIST_FILE.exists():
+            return None, note + " No earlier download to fall back on."
+        df = pd.read_csv(SECLIST_FILE, dtype=str).set_index("isin")
+        when = saved_at[:10] if saved_at else "unknown date"
+        return df, (f"{note} Using the last successful download, from {when} "
+                    f"({len(df):,} securities).")
+    if fetcher._halted:
+        return saved("Skipped downloading the securities list (NSDL is blocking).")
+
+    try:
+        fetcher._wait_turn()
+        r = fetcher._session().get(SECLIST_URL, timeout=SECLIST_TIMEOUT,
+                                   verify=fetcher._verify,
+                                   headers={"Accept": "*/*"})
+        if r.status_code != 200:
+            raise ValueError(f"HTTP {r.status_code}")
+        df = _seclist_frame(r.content)
+    except ValueError as e:
+        if str(e) in (ERR_BLOCKED, ERR_CHALLENGE):
+            fetcher._halted = str(e)
+        return saved(f"Could not download the securities list ({e}).")
+    except Exception as e:
+        return saved(f"Could not download the securities list "
+                     f"({type(e).__name__}).")
+    df.to_csv(SECLIST_FILE, index=False, compression="gzip")
+    SECLIST_META.write_text(json.dumps({"downloaded": datetime.now().isoformat(
+        timespec="seconds"), "source": SECLIST_URL}))
+    return df.set_index("isin"), f"Downloaded the NSDL securities list ({len(df):,} securities)."
+
+
+def seclist_ratings(text):
+    """'CRISIL AAA/Stable ();IND AA+/Positive ()' -> the API's format,
+    'CRISIL: AAA (Stable); India Ratings: AA+ (Positive)'."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    parts = []
+    for p in text.split(";"):
+        p = re.sub(r"\([^)]*\)", "", p).strip()      # "()", "(ISSUER NOT COOPERATING*)"
+        if not p or " " not in p:
+            continue
+        agency, rest = p.split(None, 1)
+        grade, _, outlook = rest.partition("/")
+        grade, outlook = grade.strip(), outlook.strip()
+        if not grade:
+            continue
+        s = f"{short_agency(agency)}: {grade}"
+        if outlook and outlook != "-":
+            s += f" ({outlook})"
+        parts.append(s)
+    return "; ".join(parts) or None
+
+
+def seclist_values(row):
+    """Our enrichment fields, as far as the securities list can supply them."""
+    def val(k):
+        v = row.get(k)
+        return v.strip() if isinstance(v, str) and v.strip() else None
+
+    coupon = None
+    c = val("coupon")
+    if c:
+        try:
+            coupon = float(c.rstrip("% "))
+        except ValueError:
+            coupon = None
+    if coupon is None:
+        # Reuse the API logic on the description ("8.70% SECURED..." / MLD).
+        coupon = extract_coupon({"secType": ""},
+                                {"instrumentsVo": {"instruments":
+                                                   {"instrumentDesc": val("desc") or ""}}})
+    sector = val("sector")
+    return dict(
+        type_of_issuer=val("owner"),
+        industry=re.sub(r"\s*\(IN\d+\)\s*$", "", sector).strip() if sector else None,
+        nsdl_name=val("issuer"),
+        ratings=seclist_ratings(val("rating")),
+        coupon=coupon,
+        allotment=_nsdl_date(val("allot")),
+        maturity=_nsdl_date(val("redeem")),
+        mode=val("mode"),
+    )
+
+
+# --------------------------------------------------------------------------
 # Extraction helpers
 # --------------------------------------------------------------------------
 AGENCY_PATTERNS = [
@@ -322,6 +494,9 @@ AGENCY_PATTERNS = [
     (r"\bCARE\b",          "CARE"),
     (r"INDIA\s+RATINGS?\b", "India Ratings"),
     (r"\bFITCH\b",         "India Ratings"),
+    (r"^IND\b",            "India Ratings"),
+    (r"^IVR\b",            "Infomerics"),
+    (r"^BWR\b",            "Brickwork"),
     (r"\bACUITE\b",        "Acuite"),
     (r"\bBRICKWORK\b",     "Brickwork"),
     (r"\bINFOMERICS\b",    "Infomerics"),
@@ -898,6 +1073,7 @@ def run_pipeline(frames, progress_cb=None):
 
     unique_isins = sorted(df[COL_ISIN].unique())
     fetcher = Fetcher()
+    seclist, seclist_status = load_securities_list(fetcher)
     results = {}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = [pool.submit(fetcher.fetch_isin, i) for i in unique_isins]
@@ -911,9 +1087,13 @@ def run_pipeline(frames, progress_cb=None):
     # Backstop for the sheet-level exclusion: if a future file mixes public
     # issues into a private sheet, or renames the public sheet, NSDL's own
     # mode-of-issue field still catches them.
-    public = [i for i in unique_isins
-              if str(_instrument_block(results[i]["instrument"]).get("modeOfIssue") or "")
-              .strip().lower() == "public issue"]
+    def mode_of_issue(i):
+        m = _instrument_block(results[i]["instrument"]).get("modeOfIssue")
+        if not m and seclist is not None and i in seclist.index:
+            m = seclist.at[i, "mode"] if "mode" in seclist.columns else None
+        return str(m or "").strip().lower()
+
+    public = [i for i in unique_isins if mode_of_issue(i) == "public issue"]
     if public:
         dropped = df[df[COL_ISIN].isin(public)]
         audit = pd.concat([audit, pd.DataFrame(
@@ -927,22 +1107,56 @@ def run_pipeline(frames, progress_cb=None):
         if df.empty:
             raise ValueError("Every row was a public issue - nothing left to analyse.")
 
-    enrich, exceptions = {}, []
+    enrich, exceptions, fetch_errors = {}, [], Counter()
+    from_list = {}                                   # isin -> filled field labels
     for isin in unique_isins:
         p = results[isin]
         t, ind, nsdl_name = extract_issuer(p["isin"])
         allot, maturity, perpetual = extract_dates(p["instrument"])
-        enrich[isin] = dict(
+        e = enrich[isin] = dict(
             type_of_issuer=t, industry=ind, nsdl_name=nsdl_name,
             ratings=extract_ratings(p["ratings"]),
             category=extract_category(p["instrument"]),
             coupon=extract_coupon(p["isin"], p["instrument"]),
             allotment=allot, maturity=maturity, perpetual=perpetual)
-        failed = [f"{lbl} ({fetcher.errors.get(f'{key}:{isin}', 'no data')})"
-                  for lbl, key in [("issuer details", "isin"),
-                                   ("credit ratings", "ratings"),
-                                   ("instrument", "instrument")]
-                  if p[key] is None]
+
+        # Fill whatever the API lookups failed to return from the securities
+        # list. Only failed lookups are filled: a field NSDL's API returned
+        # empty on purpose stays empty.
+        sl = (seclist_values(seclist.loc[isin])
+              if seclist is not None and isin in seclist.index else None)
+        covered = set()
+        if sl:
+            fill = {"isin": ["type_of_issuer", "industry", "nsdl_name"],
+                    "ratings": ["ratings"],
+                    "instrument": ["coupon", "allotment", "maturity"]}
+            labels = {"type_of_issuer": "issuer type", "industry": "industry",
+                      "nsdl_name": "issuer name", "ratings": "ratings",
+                      "coupon": "coupon", "allotment": "allotment date",
+                      "maturity": "maturity date"}
+            for key, fields in fill.items():
+                if p[key] is not None:
+                    continue
+                got = [f for f in fields if e.get(f) is None and sl.get(f) is not None]
+                for f in got:
+                    e[f] = sl[f]
+                if got:
+                    covered.add(key)
+                    from_list.setdefault(isin, []).extend(labels[f] for f in got)
+
+        failed = []
+        for lbl, key in [("issuer details", "isin"), ("credit ratings", "ratings"),
+                         ("instrument", "instrument")]:
+            if p[key] is not None:
+                continue
+            reason = fetcher.errors.get(f"{key}:{isin}", "no data")
+            if key in covered:
+                note = ("filled from securities list, except category"
+                        if key == "instrument" else "filled from securities list")
+                failed.append(f"{lbl} ({reason}; {note})")
+            else:
+                failed.append(f"{lbl} ({reason})")
+                fetch_errors[reason] += 1
         if failed:
             src = df.loc[df[COL_ISIN] == isin, COL_NAME].iloc[0]
             exceptions.append((isin, src, failed))
@@ -966,6 +1180,12 @@ def run_pipeline(frames, progress_cb=None):
         for ld, al in zip(df[COL_DATE], df["Original Allotment Date"])
     ]
 
+    listed = df[COL_ISIN].isin(from_list.keys())
+    df.loc[listed, "Data Notes"] = [
+        "; ".join(filter(None, [n, "from NSDL securities list: "
+                                + ", ".join(from_list[i])]))
+        for n, i in zip(df.loc[listed, "Data Notes"], df.loc[listed, COL_ISIN])]
+
     perp = col("perpetual").fillna(False).astype(bool)
     df.loc[perp, "Data Notes"] = (df.loc[perp, "Data Notes"]
                                   .map(lambda s: "; ".join(filter(None, [s, "perpetual"]))))
@@ -979,8 +1199,7 @@ def run_pipeline(frames, progress_cb=None):
     df = df[[c for c in OUTPUT_ORDER if c in df.columns]]
     top50 = (df.groupby("Clean Issuer Name")[COL_AMT].sum()
                .sort_values(ascending=False).head(50).index.tolist())
-    fetch_errors = Counter(fetcher.errors.values())
-    return df, top50, exceptions, audit, fetch_errors
+    return df, top50, exceptions, audit, fetch_errors, seclist_status
 
 
 # Chart field names must stay free of "." and "[]" - Vega-Lite parses those as
@@ -1591,7 +1810,8 @@ def main():
 
         t0 = time.time()
         try:
-            df, top50, exceptions, audit, fetch_errors = run_pipeline(frames, progress_cb=cb)
+            (df, top50, exceptions, audit, fetch_errors,
+             seclist_status) = run_pipeline(frames, progress_cb=cb)
         except ValueError as e:
             prog.empty()
             st.session_state.pop("result", None)
@@ -1601,7 +1821,7 @@ def main():
         summary = build_summary(df)
         st.session_state["result"] = dict(
             signature=signature, df=df, exceptions=exceptions, audit=audit,
-            fetch_errors=fetch_errors,
+            fetch_errors=fetch_errors, seclist_status=seclist_status,
             summary=summary, removed=total_rows - len(df),
             xlsx=build_workbook_bytes(df, top50, exceptions, audit, summary),
             file_name=f"NCD_Enriched_{datetime.now():%Y-%m-%d}.xlsx")
@@ -1612,13 +1832,16 @@ def main():
     df, exceptions, audit, summary = (result["df"], result["exceptions"],
                                       result["audit"], result["summary"])
 
+    if result.get("seclist_status"):
+        st.caption(result["seclist_status"])
     problems = {r: n for r, n in result.get("fetch_errors", {}).items() if r != ERR_NO_RECORD}
     if problems:
         lines = [f"- **{r}** - {n:,} lookup(s). "
                  + next((h for k, h in ERR_HELP.items() if r.startswith(k)), "")
                  for r, n in sorted(problems.items(), key=lambda x: -x[1])]
-        st.error("Some NSDL lookups failed, so enriched columns are blank for "
-                 "those ISINs. Previously cached ISINs are unaffected.\n\n"
+        st.error("Some NSDL lookups failed and the securities list couldn't "
+                 "cover them, so enriched columns are blank for those ISINs. "
+                 "Previously cached ISINs are unaffected.\n\n"
                  + "\n".join(lines))
 
     st.success(f"{len(df):,} listings after removing {result['removed']:,} duplicated "
@@ -1663,10 +1886,11 @@ def main():
             st.success("The three files agreed on every shared ISIN.")
     with tabs[4]:
         if exceptions:
-            st.caption("Each failed lookup shows its reason. 'No record at NSDL' is "
-                       "typical of securitised debt (PTCs, trusts) rather than NCDs; "
-                       "any other reason is a fetch problem - see the error above. "
-                       "Source columns are kept; enriched columns stay blank.")
+            st.caption("Each failed lookup shows its reason. 'Not at NSDL' is "
+                       "typical of securitised debt (PTCs, SDIs) rather than NCDs. "
+                       "Where the NSDL securities list had the ISIN, its values "
+                       "were used instead and the lookup says so. Source columns "
+                       "are kept; anything still missing stays blank.")
             st.dataframe(pd.DataFrame(
                 [(i, n, ", ".join(f)) for i, n, f in exceptions],
                 columns=["ISIN", "Company Name", "Failed lookups"]), hide_index=True)
