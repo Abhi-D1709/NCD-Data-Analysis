@@ -75,7 +75,7 @@ logged on the `Reconciliation` sheet.
 4. `Top_50_Issuers` - live COUNTIFS/SUMIFS formulas against sheet 1
 5. `Reconciliation` - cross-file disagreements and any excluded public issues
 6. `Exceptions` - ISINs whose lookups failed, with the reason for each
-   ("No record at NSDL" is typical of PTCs and trusts; anything else - TLS
+   ("Not at NSDL" is typical of PTCs and SDIs; anything else - TLS
    error, firewall block, timeout - is a fetch problem, also flagged in red in
    the app)
 
@@ -83,6 +83,17 @@ logged on the `Reconciliation` sheet.
 
 `nsdl_cache.json` (next to the app) stores every successful API response;
 already-seen ISINs resolve instantly. Public data, no secrets.
+
+## NSDL securities list (fallback)
+
+When an API lookup fails, the app fills what it can from NSDL's list of all
+active securities (`bdsinfo/listofsecurities?type=Active`): issuer type,
+industry, issuer name, ratings, coupon, allotment and maturity dates.
+Category of Instrument isn't in the list. Filled rows say so in Data Notes.
+
+The list is downloaded at most once a day when a build runs. NSDL's download
+is unreliable (it fails in a browser too), so the last good copy is kept in
+`securities_list.csv.gz` (committed) and used when a download fails.
 
 ## NSDL certificate
 
